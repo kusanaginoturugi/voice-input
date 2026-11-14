@@ -94,7 +94,10 @@ while [ "$#" -gt 0 ]; do
   [ "$1" = -o ] && out=$2
   [ "$1" = --data-binary ] && payload=$2
   if [ "$1" = --form-string ]; then
-    case "$2" in prompt=*) prompt=${2#prompt=} ;; esac
+    case "$2" in
+      prompt=*) prompt=${2#prompt=} ;;
+      vocabulary=*) printf '%s\n---\n' "${2#vocabulary=}" >> "$T/whisper-vocabularies" ;;
+    esac
   fi
   case "$1" in *chat/completions) is_llm=1 ;; *systemone) is_judge=1 ;; esac
   shift
@@ -742,6 +745,18 @@ EOF
   [ "$(cat "$T/whisper-prompts")" = 'Claude Code、Hyprland、quickshell、SKK、目次、多数決' ]
   jq -e '.whisper_prompt == "Claude Code、Hyprland、quickshell、SKK、目次、多数決" and .prompt_retried == false' \
     "$XDG_STATE_HOME/voice-input/history.jsonl"
+}
+
+@test "読み付きの言葉はプロンプトでは読みを外し、vocabulary には読み付きで全部送る" {
+  mkdir -p "$XDG_CONFIG_HOME/voice-input"
+  printf 'Claude Code=クロードコード、llama.cpp = ラマシーピーピー/ラマシピ\nPDF\n=読みだけ\n' > "$XDG_CONFIG_HOME/voice-input/prompt.txt"
+  printf '木字\t目次\nclaude\tClaude Code\n' > "$XDG_CONFIG_HOME/voice-input/dictionary.tsv"
+  export VOICE_INPUT_PROMPT_MAX=21
+  start_fake_recording
+  run "$SCRIPT"
+  [ "$status" -eq 0 ]
+  [ "$(cat "$T/whisper-prompts")" = 'Claude Code、llama.cpp' ]
+  [ "$(cat "$T/whisper-vocabularies")" = $'Claude Code=クロードコード\nllama.cpp = ラマシーピーピー/ラマシピ\nPDF\n目次\n---' ]
 }
 
 @test "Whisper のプロンプトは上限の文字数までにする" {

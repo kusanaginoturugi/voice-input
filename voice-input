@@ -231,35 +231,50 @@ $pairs
 EOF
 }
 
-# Whisper の初期プロンプト。出てきそうな言葉を渡すと、聞き取りがその言葉に寄る。
-# prompt.txt の言葉（1行1語か、読点区切り。# で始まる行は飛ばす）を先に、辞書の「正」の言葉を後に読点でつなぐ。
-# 文章で渡すと「もう言った」と見なして何も返さないことがあるので、言葉だけを並べる。
-# 長すぎると Whisper が切り捨てるので prompt_max 文字までにする
-build_prompt() {
+# prompt.txt の言葉（1行1語か、読点区切り。# で始まる行は飛ばす）を先に、辞書の「正」の言葉を後に、
+# 重複を除いて1行1つで出す。prompt.txt では「語=読み/読み」と読みを付けられる（Haas の Vocabulary 用）
+prompt_entries() {
   [ "$prompt_enabled" = 1 ] || return 0
   {
     if [ -r "$prompt_file" ]; then grep -v '^#' "$prompt_file" || true; fi
     if [ -r "$dictionary_file" ]; then grep -v '^#' "$dictionary_file" | cut -f 2 || true; fi
-  } | jq -Rrn --argjson max "$prompt_max" '
-    [inputs | splits("[,、]") | gsub("^\\s+|\\s+$"; "") | select(length > 0)]
-    | reduce .[] as $word ([]; if any(.[]; . == $word) then . else . + [$word] end)
+  } | jq -Rrn '
+    def word: sub("\\s*=.*$"; "");
+    [inputs | splits("[,、]") | gsub("^\\s+|\\s+$"; "") | select(length > 0 and (word | length) > 0)]
+    | reduce .[] as $entry ([]; ($entry | word) as $word
+        | if any(.[]; word == $word) then . else . + [$entry] end)
+    | .[]'
+}
+
+# Whisper の初期プロンプト。出てきそうな言葉を渡すと、聞き取りがその言葉に寄る。
+# 文章で渡すと「もう言った」と見なして何も返さないことがあるので、言葉だけ（読みは外す）を読点でつなぐ。
+# 長すぎると Whisper が切り捨てるので prompt_max 文字までにする
+build_prompt() {
+  prompt_entries | jq -Rrn --argjson max "$prompt_max" '
+    [inputs | sub("\\s*=.*$"; "")]
     | reduce .[] as $word (""; if . == "" then (if ($word | length) <= $max then $word else . end)
         elif (length + 1 + ($word | length)) <= $max then . + "、" + $word else . end)'
+}
+
+# Haas-ASR のサーバーに vocabulary として渡す言葉。読み付きのまま、上限なしで1行1つ。
+# whisper-server は知らないフィールドを無視する
+build_vocabulary() {
+  prompt_entries
 }
 
 has_text() {
   [ -f "$text_base.txt" ] && grep -q '[^[:space:]]' "$text_base.txt"
 }
 
-# GPU の whisper-server で文字起こしする。$1 は初期プロンプト（空なら付けない）。
-# プロンプトは @ や < で始まるとファイル扱いになる -F ではなく --form-string で送る
+# GPU の whisper-server で文字起こしする。$1 は初期プロンプト、$2 は vocabulary（空なら付けない）。
+# @ や < で始まるとファイル扱いになる -F ではなく --form-string で送る
 transcribe_gpu() {
   rm -f "$text_base.txt"
-  if [ -n "$1" ]; then
-    set -- --form-string "prompt=$1"
-  else
-    set --
-  fi
+  gpu_prompt=${1-}
+  gpu_vocabulary=${2-}
+  set --
+  if [ -n "$gpu_prompt" ]; then set -- "$@" --form-string "prompt=$gpu_prompt"; fi
+  if [ -n "$gpu_vocabulary" ]; then set -- "$@" --form-string "vocabulary=$gpu_vocabulary"; fi
   curl --fail --silent --show-error --connect-timeout 1 --max-time 300 \
     -F "file=@$audio;type=audio/wav" -F 'language=ja' \
     -F 'no_timestamps=true' -F 'response_format=text' "$@" \
@@ -420,11 +435,13 @@ if [ -f "$pid_file" ]; then
   processing_started_ms=$(date +%s%3N)
   whisper_model="${VOICE_INPUT_WHISPER_MODEL:-ggml-medium-q8_0.bin}"
   whisper_prompt=$(build_prompt 2>/dev/null) || whisper_prompt=
+  whisper_vocabulary=$(build_vocabulary 2>/dev/null) || whisper_vocabulary=
   prompt_retried=false
   # プロンプト付きで空が返ったら、プロンプトに引っ張られて何も書かなかったとみなし、外してやり直す
-  if transcribe_gpu "$whisper_prompt" && ! has_text && [ -n "$whisper_prompt" ]; then
+  if transcribe_gpu "$whisper_prompt" "$whisper_vocabulary" && ! has_text &&
+    [ -n "$whisper_prompt$whisper_vocabulary" ]; then
     prompt_retried=true
-    transcribe_gpu '' || true
+    transcribe_gpu '' '' || true
   fi
   if ! has_text; then
     "$hud" -s off --no-voice '音声入力: GPU処理失敗、CPUへ切替' >/dev/null 2>&1 || true

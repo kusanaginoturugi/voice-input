@@ -64,6 +64,12 @@ Whisper には、出てきそうな言葉を「初期プロンプト」として
 - プロンプト付きで空の結果が返ったら、プロンプトを外してやり直す（GPU でも CPU でも）。
 - `VOICE_INPUT_PROMPT=0` でプロンプトを付けない。
 
+[Haas-ASR](https://github.com/third-intelligence/Haas-ASR) のサーバー（`VOICE_INPUT_WHISPER_URL` で向ける）には、同じ言葉を `vocabulary` フィールドでも送る。Haas は初期プロンプトを使わず、言葉をデコード中にブーストして表記を直す（Vocabulary）。
+
+- `prompt.txt` では `Claude Code=クロードコード` や `llama.cpp=ラマシーピーピー/ラマシピ` のように、`=` の後に Haas が書く読みを `/` 区切りで付けられる。Whisper のプロンプトには読みを外した言葉だけを渡す。
+- 読みは Haas がカナで書く語にだけ要る。`PDF` のような英字の語は、Haas が小文字（pdf）で書いても大文字小文字を問わず拾うので読みは要らない。
+- `vocabulary` は120文字の上限なしで全部送る。whisper-server は知らないフィールドを無視するので、Whisper に向けていても害はない。
+
 履歴には使ったプロンプトを `whisper_prompt`、外してやり直したかを `prompt_retried` に記録し、`voice-inputctl logs` の詳細にも表示する。
 
 ## 清書オプション

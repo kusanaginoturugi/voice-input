@@ -285,3 +285,13 @@ make test
 ```
 
 次の `SUPER + H` から新しい内容が使われる。`cli-hud` 側の表示文言や更新間隔を変える場合は `~/.config/quickshell/cli-hud/shell.qml`、状態の判定を変える場合は `~/.local/bin/hud-probe` を編集する。
+
+## Cohere Transcribe 2.0 Nano（2026-12-12〜）
+
+SUPER+H の音声入力は `nano-asr/` のサーバー（`127.0.0.1:7861/inference`、`systemd/user/voice-input-nano.service`）に向けている。
+Haas-ASR（`:7860`）と同じ whisper-server 互換の口で、`VOICE_INPUT_WHISPER_URL` を変えれば戻せる（Haas のサービスは残してある）。
+
+- 選んだ理由：local-llm-video 第12弾の音声認識の比べ合い（VOICEVOX の声 1,000 行余り）で、カナの誤り 1.78%（Haas 2.49%）、用語を書けた数 335（Haas 312）
+- 遅さ：5 秒の発話で約 0.2 秒（Haas は約 0.03 秒）。読み込み 8 秒ほどは起動時に 1 回だけ。VRAM 約 1.1〜1.5GB
+- Nano はカスタム語彙を持たないので、`vocabulary`（`prompt.txt` の言葉）と `prompt` は無視する。言葉の表記は後段の辞書（`dictionary.tsv`）と LLM の誤変換直しに任せる
+- 環境：`cd nano-asr && uv sync`（transformers は Nano のため GitHub の main）。モデルは初回に Hugging Face のキャッシュへ落ちてくる

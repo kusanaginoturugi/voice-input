@@ -1,0 +1,15 @@
+[project]
+name = "nano-asr"
+version = "0.1.0"
+description = "Cohere Transcribe 2.0 Nano behind a whisper-server compatible /inference"
+requires-python = ">=3.12"
+dependencies = [
+  "huggingface_hub",
+  "soundfile",
+  "torch",
+  # Nano's model code is only in transformers' main branch (2026-12)
+  "transformers[torch,audio] @ git+https://github.com/huggingface/transformers",
+]
+
+[tool.uv]
+package = false

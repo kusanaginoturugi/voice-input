@@ -1,0 +1,11 @@
+[Unit]
+Description=Cohere Transcribe 2.0 Nano for voice-input (whisper-compatible /inference)
+
+[Service]
+WorkingDirectory=%h/src/voice-input/nano-asr
+ExecStart=%h/.local/bin/uv run --quiet python server.py --port 7861
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

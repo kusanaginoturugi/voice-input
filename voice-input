@@ -6,9 +6,25 @@ umask 077
 state_dir="${XDG_RUNTIME_DIR:?}/voice-input"
 audio="$state_dir/input.wav"
 pid_file="$state_dir/recording.pid"
-cpu_model="${XDG_DATA_HOME:-$HOME/.local/share}/whisper/ggml-small.bin"
-whisper_cli="${VOICE_INPUT_WHISPER_CLI:-/usr/bin/whisper-cli}"
 whisper_url="${VOICE_INPUT_WHISPER_URL:-http://127.0.0.1:8082/inference}"
+asr_file="${XDG_CONFIG_HOME:-$HOME/.config}/voice-input/asr"
+asr_backend=haas
+if [ -r "$asr_file" ]; then
+  configured_asr=$(head -n 1 "$asr_file")
+  [ -z "$configured_asr" ] || asr_backend=$configured_asr
+fi
+asr_backend="${VOICE_INPUT_ASR_BACKEND:-$asr_backend}"
+case "$asr_backend" in
+  haas) whisper_model_default=Haas-ja-v1.5 ;;
+  nano) whisper_model_default=cohere-transcribe-2.0-nano ;;
+  *) whisper_model_default=ggml-medium-q8_0.bin ;;
+esac
+whisper_model="${VOICE_INPUT_WHISPER_MODEL:-$whisper_model_default}"
+# voice-input-asr が GPU の空きが足りずに CPU で動いているときは、モデル名に添えて見せる
+if [ -z "${VOICE_INPUT_WHISPER_URL-}" ] && [ -r "${XDG_RUNTIME_DIR:?}/voice-input/asr-device" ] &&
+  [ "$(head -n 1 "$XDG_RUNTIME_DIR/voice-input/asr-device")" = cpu ]; then
+  whisper_model="$whisper_model (CPU)"
+fi
 cleanup_enabled="${VOICE_INPUT_CLEANUP:-0}"
 llm_url="${VOICE_INPUT_LLM_URL:-http://127.0.0.1:8080/v1/chat/completions}"
 fix_prompt='音声認識の結果には、読みが同じで漢字が違う誤変換（例：木字→目次、多数結→多数決、注出→抽出）が含まれることがあります。文脈から明らかな誤変換だけを見つけ、誤っている語と正しい語の組を返してください。正しい語は誤っている語と同じ読み・同じ文字数にしてください。言い回し、語尾、口調、句読点、カタカナ語、固有名詞は直さないでください。確信がなければ返さないでください。誤変換がなければ空の配列を返してください。{"fixes":[{"wrong":"誤っている語","right":"正しい語"}]} の形の JSON だけを返してください。'
@@ -29,6 +45,7 @@ hud="$HOME/.local/bin/hud"
 hud_status_cmd="$HOME/.local/bin/hud-status"
 text_base="$state_dir/transcript"
 hud_status="$state_dir/hud-status"
+asr_model_file="$state_dir/asr-model"
 volume_file="$state_dir/sink-volume"
 target_file="$state_dir/target-window"
 dialog_enabled="${VOICE_INPUT_DIALOG:-1}"
@@ -266,29 +283,24 @@ has_text() {
   [ -f "$text_base.txt" ] && grep -q '[^[:space:]]' "$text_base.txt"
 }
 
-# GPU の whisper-server で文字起こしする。$1 は初期プロンプト、$2 は vocabulary（空なら付けない）。
+# whisper-server 互換 API で文字起こしする。URL、ログ、プロンプト、語彙を渡す。
 # @ や < で始まるとファイル扱いになる -F ではなく --form-string で送る
-transcribe_gpu() {
+transcribe() {
   rm -f "$text_base.txt"
-  gpu_prompt=${1-}
-  gpu_vocabulary=${2-}
+  asr_url=$1
+  asr_log=$2
+  gpu_prompt=${3-}
+  gpu_vocabulary=${4-}
   set --
   if [ -n "$gpu_prompt" ]; then set -- "$@" --form-string "prompt=$gpu_prompt"; fi
   if [ -n "$gpu_vocabulary" ]; then set -- "$@" --form-string "vocabulary=$gpu_vocabulary"; fi
   curl --fail --silent --show-error --connect-timeout 1 --max-time 300 \
     -F "file=@$audio;type=audio/wav" -F 'language=ja' \
     -F 'no_timestamps=true' -F 'response_format=text' "$@" \
-    "$whisper_url" -o "$text_base.txt" 2>"$state_dir/gpu.log"
-}
-
-transcribe_cpu() {
-  rm -f "$text_base.txt"
-  if [ -n "$1" ]; then
-    set -- --prompt "$1"
-  else
-    set --
-  fi
-  "$whisper_cli" -t 12 -m "$cpu_model" -f "$audio" -l ja -nt "$@" -otxt -of "$text_base" >/dev/null 2>"$state_dir/cpu.log"
+    "$asr_url" -o "$text_base.txt" 2>"$asr_log" || {
+      rm -f "$text_base.txt"
+      return 1
+    }
 }
 
 dialog_available() {
@@ -297,7 +309,7 @@ dialog_available() {
 
 # ダイアログに表示させる状態を書く。途中まで書いたファイルを読ませないように置き換える
 write_dialog_state() {
-  jq -nc --arg phase "$1" --arg text "${2-}" '{phase: $phase, text: $text}' > "$dialog_state.tmp" &&
+  jq -nc --arg phase "$1" --arg text "${2-}" --arg model "$whisper_model" '{phase: $phase, text: $text, model: $model}' > "$dialog_state.tmp" &&
     mv -f -- "$dialog_state.tmp" "$dialog_state"
 }
 
@@ -398,6 +410,7 @@ if [ -f "$pid_file" ]; then
   done
 
   printf '%s transcribing\n' "$$" > "$hud_status"
+  printf '%s\n' "$whisper_model" > "$asr_model_file"
   # 録音開始時に開いたダイアログがあれば、文字起こし中の表示にする
   dialog_session=0
   if [ -f "$dialog_pid_file" ] && [ -f "$dialog_state" ] && [ ! -f "$dialog_rc_file" ]; then
@@ -415,7 +428,7 @@ if [ -f "$pid_file" ]; then
     if [ "$restore_ime" = 1 ]; then
       fcitx5-remote -o >/dev/null 2>&1 || true
     fi
-    rm -f "$hud_status"
+    rm -f "$hud_status" "$asr_model_file"
     "$hud_status_cmd" clear voice-input >/dev/null 2>&1 || true
     # 途中で失敗したら、開いたままのダイアログを閉じさせる
     if [ "$dialog_session" = 1 ] && [ "$dialog_done" = 0 ]; then
@@ -433,37 +446,18 @@ if [ -f "$pid_file" ]; then
   [ "$(hyprctl submap)" = voice_input_typing ] || exit 1
   rm -f "$text_base.txt"
   processing_started_ms=$(date +%s%3N)
-  whisper_model="${VOICE_INPUT_WHISPER_MODEL:-ggml-medium-q8_0.bin}"
   whisper_prompt=$(build_prompt 2>/dev/null) || whisper_prompt=
   whisper_vocabulary=$(build_vocabulary 2>/dev/null) || whisper_vocabulary=
   prompt_retried=false
   # プロンプト付きで空が返ったら、プロンプトに引っ張られて何も書かなかったとみなし、外してやり直す
-  if transcribe_gpu "$whisper_prompt" "$whisper_vocabulary" && ! has_text &&
+  if transcribe "$whisper_url" "$state_dir/asr.log" "$whisper_prompt" "$whisper_vocabulary" && ! has_text &&
     [ -n "$whisper_prompt$whisper_vocabulary" ]; then
     prompt_retried=true
-    transcribe_gpu '' '' || true
+    transcribe "$whisper_url" "$state_dir/asr.log" '' '' || true
   fi
   if ! has_text; then
-    "$hud" -s off --no-voice '音声入力: GPU処理失敗、CPUへ切替' >/dev/null 2>&1 || true
-    "$hud_status_cmd" set voice-input '音声入力: CPUで処理中' >/dev/null 2>&1 || true
-    if [ ! -f "$cpu_model" ] || [ ! -x "$whisper_cli" ]; then
-      exit 1
-    fi
-    whisper_model=${cpu_model##*/}
-    if ! transcribe_cpu "$whisper_prompt"; then
-      # パッケージ版 whisper-cli も GPU を使うので、VRAM が埋まっていると落ちる
-      if grep -q 'out of memory' "$state_dir/cpu.log"; then
-        "$hud" -s off --no-voice '音声入力: VRAM不足で処理できません' >/dev/null 2>&1 || true
-      fi
-      exit 1
-    fi
-    if ! has_text && [ -n "$whisper_prompt" ]; then
-      prompt_retried=true
-      transcribe_cpu '' || exit 1
-    fi
-  fi
-
-  if ! has_text; then
+    message="音声入力: 文字起こしに失敗しました（$whisper_model）"
+    "$hud" -s off --no-voice "$message" >/dev/null 2>&1 || notify-send '音声入力' "$message" >/dev/null 2>&1 || true
     exit 1
   fi
 
@@ -531,7 +525,7 @@ if [ -f "$pid_file" ]; then
   promoted='[]'
   dialog_status=disabled
   dialog_ms=0
-  rm -f "$hud_status"
+  rm -f "$hud_status" "$asr_model_file"
   "$hud_status_cmd" clear voice-input >/dev/null 2>&1 || true
   dialog_started_ms=$(date +%s%3N)
   dialog_result=0
@@ -625,6 +619,7 @@ fi
 restore_volume
 lower_volume
 rm -f "$audio" "$text_base.txt"
+printf '%s\n' "$whisper_model" > "$asr_model_file"
 # 貼り先は、録音を始めたときに前面にあったウィンドウ
 hyprctl activewindow -j 2>/dev/null | jq -r '.address // empty' > "$target_file" 2>/dev/null || rm -f "$target_file"
 pw-record --rate 16000 --channels 1 "$audio" >/dev/null 2>&1 &

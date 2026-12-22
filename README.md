@@ -8,14 +8,14 @@
 
 1. 1回目の `SUPER + H` で録音を開始する。既定の出力先と音量を保存し、その出力先を元の20%に下げる。録音は `${XDG_RUNTIME_DIR}/voice-input/input.wav` に保存する。そのとき前面にあるウィンドウを貼り先として `target-window` に覚え、確認ダイアログを「録音中」の表示で開く。
 2. 2回目の `SUPER + H`（またはダイアログの `Ctrl + Enter`）で録音を止め、出力音量をすぐに戻す。ダイアログは「文字起こし中」の表示になる。録音中には文字を入力しない。録音中にダイアログを `Esc` でやめると、録音を捨てて音量を戻す。
-3. 録音全体を `127.0.0.1:8082/inference`（`VOICE_INPUT_WHISPER_URL` で変更できる。whisper-server と同じ形式で受ける Haas-ASR のサーバーにも向けられる）に送り、日本語・タイムスタンプなしのテキストを取得する。GPU 処理が失敗するか空の結果を返した場合は、HUD に切替を表示して CPU の small モデルで同じ録音を再処理する。
+3. 録音全体を `127.0.0.1:8082/inference`（`VOICE_INPUT_WHISPER_URL` で変更できる。whisper-server と同じ形式で受ける Haas-ASR のサーバーにも向けられる）に送り、日本語・タイムスタンプなしのテキストを取得する。認識サーバーは1つだけで、別のモデルへの切り替え（フォールバック）はしない。失敗するか空の結果を返したら、HUD に通知して終了する。
 4. 清書を有効にした場合（`VOICE_INPUT_CLEANUP=1`）、10文字以上の認識結果はローカルの llama.cpp に送り、フィラーと言い直しの削除、句読点の調整を依頼する。15秒以内に清書できない場合や結果が空の場合は原文を使う。
 5. 辞書（後述）で置き換え、確認ダイアログに入れて編集できるようにする。文字起こしに失敗したらダイアログを閉じる。`Esc` でやめた場合は何も貼らない。送信したら、前面のウィンドウが録音開始時と違えばそのウィンドウへフォーカスを戻す。閉じられていた場合は貼らずにクリップボードへコピーし、HUD で知らせる。
 6. Whisper の原文をクリップボードへコピーする。清書した場合は清書結果をコピーし直すので、原文は DMS のクリップボード履歴（`SUPER + CTRL + V`）に残る。次に `hyprctl eval 'voice_input_paste()'` で、`SUPER + V` と同じ貼り付けキー（端末は `Ctrl+Shift+V`、それ以外は `Ctrl+V`）を Hyprland から入力先へ送る。貼り付けは IME を通らないので、IME が有効でも長い文が崩れない。Hyprland 設定が `voice_input_paste` を公開していない環境では、従来どおり IME を一時的に無効にして `wtype` で打ち込む。
 7. ダイアログで直していれば、変わった語の組を学習候補に記録する（後述）。
 8. 清書を適用した入力は、文字を返した後で別プロセスの評価モデルに渡す。評価待ちで文字入力を止めず、完了したら点数と判定段階を HUD に表示する。
 
-録音した WAV は次の録音開始時まで残る。Whisper の原文は `transcript.txt`、清書に成功した結果は `transcript.cleaned.txt` に残る。変換の失敗内容は同じディレクトリの `gpu.log`、`cpu.log` または `cleanup.log` に残る。
+録音した WAV は次の録音開始時まで残る。Whisper の原文は `transcript.txt`、清書に成功した結果は `transcript.cleaned.txt` に残る。変換の失敗内容は同じディレクトリの `asr.log` または `cleanup.log` に残る。
 
 ## 確認ダイアログ
 
@@ -61,7 +61,7 @@ Whisper には、出てきそうな言葉を「初期プロンプト」として
 - 辞書（後述）の「正」の言葉も後ろに足す。直した言葉ほど次から聞き取られやすくなる。
 - 重なった言葉は1回にし、全体を120文字（`VOICE_INPUT_PROMPT_MAX`）までにする。Whisper は長すぎるプロンプトを切り捨てるため。`prompt.txt` の言葉を優先する。
 - 文章ではなく言葉だけを並べる。言いそうな文を渡すと「もう言った」と見なして何も返さないことがある。
-- プロンプト付きで空の結果が返ったら、プロンプトを外してやり直す（GPU でも CPU でも）。
+- プロンプト付きで空の結果が返ったら、プロンプトを外してやり直す（Haas や Whisper を使うとき）。
 - `VOICE_INPUT_PROMPT=0` でプロンプトを付けない。
 
 [Haas-ASR](https://github.com/third-intelligence/Haas-ASR) のサーバー（`VOICE_INPUT_WHISPER_URL` で向ける）には、同じ言葉を `vocabulary` フィールドでも送る。Haas は初期プロンプトを使わず、言葉をデコード中にブーストして表記を直す（Vocabulary）。
@@ -136,7 +136,7 @@ GPU 版を追加したときの空き VRAM は約1.0GiB（RTX 3060 12GiB、Whisp
 
 ## 入力履歴
 
-入力が完了するたびに `${XDG_STATE_HOME:-$HOME/.local/state}/voice-input/history.jsonl` へ1行の JSON を追記する。`id` は評価ログとの照合に使う。`raw_text` は Whisper の原文、`output_text` は実際に入力した文。`whisper_model` と `llm_model` はモデル名、`cleanup_status` は `applied`（清書適用）、`failed`（清書失敗）、`short`（短文）、`disabled`（無効）、`unavailable`（jq なし）のいずれか。`whisper_ms`、`cleanup_ms`、`total_ms` はミリ秒で、全体時間は録音停止後の処理開始から文字入力完了までを測る。評価時間は `judgments.jsonl` の `judge_ms` に別記録する。Whisper が CPU に切り替わった場合の `whisper_ms` には GPU の試行も含む。Whisper サーバー側のモデル名を変えた場合は `VOICE_INPUT_WHISPER_MODEL` も合わせる。
+入力が完了するたびに `${XDG_STATE_HOME:-$HOME/.local/state}/voice-input/history.jsonl` へ1行の JSON を追記する。`id` は評価ログとの照合に使う。`raw_text` は Whisper の原文、`output_text` は実際に入力した文。`whisper_model` と `llm_model` はモデル名、`cleanup_status` は `applied`（清書適用）、`failed`（清書失敗）、`short`（短文）、`disabled`（無効）、`unavailable`（jq なし）のいずれか。`whisper_ms`、`cleanup_ms`、`total_ms` はミリ秒で、全体時間は録音停止後の処理開始から文字入力完了までを測る。評価時間は `judgments.jsonl` の `judge_ms` に別記録する。認識サーバーが CPU で動いていたときは、`whisper_model` に ` (CPU)` が付く。Whisper サーバー側のモデル名を変えた場合は `VOICE_INPUT_WHISPER_MODEL` も合わせる。
 
 ```sh
 jq -r '[.timestamp, .whisper_model, .llm_model, .cleanup_status, .whisper_ms, .cleanup_ms, .total_ms, .raw_text, .output_text] | @tsv' \
@@ -149,7 +149,7 @@ jq -r '[.timestamp, .whisper_model, .llm_model, .cleanup_status, .whisper_ms, .c
 
 - Hyprland の設定で `SUPER + H` に `env VOICE_INPUT_CLEANUP=3 voice-input`（フィラーを消して誤変換を直すモード）を割り当てる。設定ファイルはマシンによって違い、`~/.config/hypr/binds-omarchy.lua` または `~/.config/hypr/hyprland.lua` に置いている。
 - 実際に呼ばれるファイルは `~/.local/bin/voice-input`。このディレクトリの `voice-input` が編集用の原本。
-- 録音に `pw-record`、文字起こしにローカルの `whisper-server` を使う。GPU 側は `${XDG_DATA_HOME:-$HOME/.local/share}/whisper/ggml-medium-q8_0.bin`（`ggml-medium.bin` を `q8_0` に量子化したもの）、CPU への切替時は `ggml-small.bin` を使う。サーバーと CPU 版 CLI はパッケージ版の `/usr/bin/whisper-server` と `/usr/bin/whisper-cli`。
+- 録音に `pw-record`、文字起こしにローカルの Haas-ASR と Nano の whisper-server 互換 API を使う。Whisper は明示的に選択した場合に `/usr/bin/whisper-server` で動く。
 - 出力音量の変更と復元には `wpctl` を使う。録音開始時の出力先と音量を保存するため、途中で既定の出力先を変更しても元の出力先へ戻す。
 - 清書にローカルの `llama-server` と `jq` を使う。サーバーが停止していても原文入力に戻る。
 - 確認ダイアログに `quickshell`（`qs`）を使う。学習の比較に `diff` を使う。
@@ -236,12 +236,11 @@ end)
 | --- | --- | --- | --- |
 | 録音中 | `recording.pid` に録音処理の PID | ファイルがあり、PID が生きている | `● 音声入力: 録音中  (SUPER + H で確定)` |
 | 文字起こし中 | `hud-status` に `<PID> transcribing` | PID が生きている | `音声入力: 文字起こし中…` |
-| CPU へ切替 | 既存の `hud` と `hud-status` を呼び出す | 5 秒の通知と、終了までの状態表示 | `GPU処理失敗、CPUへ切替` / `CPUで処理中` |
-| VRAM 不足 | 切替後の `whisper-cli` が `out of memory` で失敗したら `hud` を呼ぶ | 5 秒の通知 | `音声入力: VRAM不足で処理できません` |
+| 認識失敗 | 認識できなければ `hud` を呼び出す | 5 秒の通知 | `音声入力: 文字起こしに失敗しました（Haas-ja-v1.5）` |
 | 清書評価 | 文字入力後に `voice-input-judge` が `hud` を呼ぶ | 評価成功時の通知 | `音声入力: 清書評価 85点（意味は保持）` / `音声入力: 清書評価 42点 要確認（重要な情報に差）` |
 | 終了後 | 状態ファイルなし | 状態なし | 非表示 |
 
-2回目の起動時に録音を止め、文字起こしが終わったら状態ファイルを消す。通常のデスクトップ通知は出さない。
+録音中と文字起こし中は `asr-model` のモデル名（CPU で動いているときは ` (CPU)` 付き）を HUD と確認ダイアログに表示する。2回目の起動時に録音を止め、文字起こしが終わったら状態ファイルを消す。HUD が利用できないときの認識失敗はデスクトップ通知で知らせる。
 
 ## デモ録画
 
@@ -266,13 +265,13 @@ sudo pacman -S --needed shellcheck bats kakasi
 make test
 ```
 
-`make test` は `shellcheck voice-input voice-inputctl voice-input-judge deploy` の後に `tests/voice-input.bats` を実行する。GitHub Actions（`.github/workflows/test.yml`）でも push と pull request のたびに同じ `make test` を Ubuntu 上で実行する。テストでは `wpctl`、`pw-record`、`hyprctl`、`curl`、`whisper-cli`、`wl-copy`、`wtype`、`fcitx5-remote`、`hud`、`hud-status` を偽のコマンドに置き換える。実際の録音、GPU、Hyprland、入力先は使わない。`HOME`、`XDG_RUNTIME_DIR`、`XDG_STATE_HOME`、`XDG_CONFIG_HOME` もテストごとの一時ディレクトリに向けるので、実行中の音声入力の状態には触れない。CPU 版 CLI のパスは環境変数 `VOICE_INPUT_WHISPER_CLI` で差し替える（既定は `/usr/bin/whisper-cli`）。清書と履歴の成功・失敗・無効化、モデル設定、評価の記録と絞り込みを確認する。
+`make test` は `shellcheck voice-input voice-inputctl voice-input-judge deploy` の後に `tests/voice-input.bats` を実行する。GitHub Actions（`.github/workflows/test.yml`）でも push と pull request のたびに同じ `make test` を Ubuntu 上で実行する。テストでは `wpctl`、`pw-record`、`hyprctl`、`curl`、`whisper-cli`、`wl-copy`、`wtype`、`fcitx5-remote`、`hud`、`hud-status` を偽のコマンドに置き換える。実際の録音、GPU、Hyprland、入力先は使わない。`HOME`、`XDG_RUNTIME_DIR`、`XDG_STATE_HOME`、`XDG_CONFIG_HOME` もテストごとの一時ディレクトリに向けるので、実行中の音声入力の状態には触れない。清書と履歴の成功・失敗・無効化、モデル設定、評価の記録と絞り込みを確認する。
 
 主に確かめている内容:
 
 - 録音開始時に出力音量を20%に下げ、停止時に戻す。ミュート中や既定の出力先がない場合も録音は始まる。
-- GPU が失敗するか空の結果を返したら、HUD に表示して CPU で再処理する。
-- 切替後の `whisper-cli` も VRAM 不足で失敗したら、HUD に表示して何も入力しない。
+- 認識が失敗するか空の結果を返したら、HUD に表示して何も入力しない。別のモデルには送らない。
+- `voice-input-asr` は、空き VRAM が足りれば GPU、足りなければ（GPU がなければ）CPU でサーバーを起動する。
 - 入力は `voice_input_typing` submap の中で行う。`voice_input_paste` があれば貼り付け、なければ `wtype` で打ち込む。失敗しても submap、IME、状態ファイルを元に戻す。
 
 ## 変更の反映
@@ -286,12 +285,25 @@ make test
 
 次の `SUPER + H` から新しい内容が使われる。`cli-hud` 側の表示文言や更新間隔を変える場合は `~/.config/quickshell/cli-hud/shell.qml`、状態の判定を変える場合は `~/.local/bin/hud-probe` を編集する。
 
-## Cohere Transcribe 2.0 Nano（2026-12-12〜）
+## 音声認識バックエンド
 
-SUPER+H の音声入力は `nano-asr/` のサーバー（`127.0.0.1:7861/inference`、`systemd/user/voice-input-nano.service`）に向けている。
-Haas-ASR（`:7860`）と同じ whisper-server 互換の口で、`VOICE_INPUT_WHISPER_URL` を変えれば戻せる（Haas のサービスは残してある）。
+SUPER+H の音声入力は統一サービス `systemd/user/voice-input-asr.service`（`voice-input-asr` ランチャー経由、`127.0.0.1:8082/inference` 固定）に向けている。
+既定のバックエンドは `haas`（Haas-ASR）。`nano`（Cohere Transcribe 2.0 Nano）や `whisper`（whisper.cpp）との切り替えは `voice-inputctl asr` 1 コマンドで設定保存とサービス再起動まで行う。常駐する認識モデルは常に1つで、別のモデルへのフォールバックはしない（2026-12-23 から。それまでは Haas が失敗したら別ポート `7861` の Nano で読み直していた）。
 
-- 選んだ理由：local-llm-video 第12弾の音声認識の比べ合い（VOICEVOX の声 1,000 行余り）で、カナの誤り 1.78%（Haas 2.49%）、用語を書けた数 335（Haas 312）
+実行先は `~/.config/voice-input/asr-device`（`auto` / `cuda` / `cpu`、既定 `auto`）で決める。`auto` は起動時の空き VRAM を見て、バックエンドに足りれば GPU、足りなければ CPU で同じモデルを動かす（Haas 3000MiB、Nano・Whisper 2000MiB。Whisper の CPU は `ggml-small.bin`）。GPU で動いていたサーバーが VRAM 不足で落ちた場合も、systemd が再起動したときに CPU を選ぶ。使った実行先は `${XDG_RUNTIME_DIR}/voice-input/asr-device` に書き、CPU のときは HUD・確認ダイアログ・履歴のモデル名に ` (CPU)` を付ける。ほかの作業で VRAM を空けたいときは、止めずに `voice-inputctl asr device cpu` で CPU に移せる。
+
+2026-12-19 に常用環境を [Haas-ja-v1.5](https://huggingface.co/third-intelligence/Haas-ja-v1.5) に切り替えた。Haas-ASR のコードは 2026-12-18 時点の `b4c7a4f` へ更新し、`~/src/Haas-ASR/local/server.py` の `/inference` を v1.5 のデモ API に対応させ、`--device` を足した。`prompt.txt` のカスタム語彙を引き続き利用する。
+
+```sh
+voice-inputctl asr show         # 現在のバックエンドを表示
+voice-inputctl asr haas         # Haas-ja-v1.5 に切り替え
+voice-inputctl asr nano         # Nano に切り替え
+voice-inputctl asr whisper      # whisper.cpp に切り替え
+voice-inputctl asr device       # 実行先（auto / cuda / cpu）と動作中の実行先を表示
+voice-inputctl asr device cpu   # CPU に固定（auto に戻すには device auto）
+```
+
+- Nano を選んだ当初の理由：local-llm-video 第12弾の音声認識の比べ合い（VOICEVOX の声 1,000 行余り）で、カナの誤り 1.78%（Haas v1.0 は 2.49%）、用語を書けた数 335（Haas v1.0 は 312）
 - 遅さ：5 秒の発話で約 0.2 秒（Haas は約 0.03 秒）。読み込み 8 秒ほどは起動時に 1 回だけ。VRAM 約 1.1〜1.5GB
 - Nano はカスタム語彙を持たないので、`vocabulary`（`prompt.txt` の言葉）と `prompt` は無視する。言葉の表記は後段の辞書（`dictionary.tsv`）と LLM の誤変換直しに任せる
 - 環境：`cd nano-asr && uv sync`（transformers は Nano のため GitHub の main）。モデルは初回に Hugging Face のキャッシュへ落ちてくる

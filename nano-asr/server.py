@@ -79,7 +79,7 @@ def handler(nano):
             try:
                 fields = parse_multipart(self.headers.get("Content-Type", ""), body)
                 text = nano.transcribe(load_audio(fields["file"]))
-            except Exception as error:  # noqa: BLE001 - the client falls back to the CPU on any failure
+            except Exception as error:  # noqa: BLE001 - the client reports a recognition error
                 return self.reply(500, json.dumps({"error": str(error)}), "application/json")
             if fields.get("response_format", b"").decode() == "text":
                 self.reply(200, text + "\n", "text/plain; charset=utf-8")

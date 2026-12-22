@@ -3,8 +3,11 @@ set -euo pipefail
 umask 077
 
 default_model=gemma-4-E4B-it-qat
+default_asr=haas
 config_dir="${XDG_CONFIG_HOME:-$HOME/.config}/voice-input"
 model_file="$config_dir/model"
+asr_file="$config_dir/asr"
+asr_device_file="$config_dir/asr-device"
 dictionary_file="$config_dir/dictionary.tsv"
 candidates_file="${XDG_STATE_HOME:-$HOME/.local/state}/voice-input/dictionary-candidates.jsonl"
 history_file="${XDG_STATE_HOME:-$HOME/.local/state}/voice-input/history.jsonl"
@@ -21,6 +24,9 @@ usage() {
   voice-inputctl model show      現在の清書モデルを表示
   voice-inputctl model ID        清書モデルを指定して保存
   voice-inputctl model reset     既定モデルに戻す
+  voice-inputctl asr [show]      現在の音声認識バックエンドを表示
+  voice-inputctl asr BACKEND     音声認識バックエンドを切替（nano / haas / whisper）
+  voice-inputctl asr device [DEV] 音声認識の実行先を表示・切替（auto / cuda / cpu。auto は VRAM が足りなければ CPU）
   voice-inputctl logs [条件]     履歴を絞り込む
   voice-inputctl dict            辞書と学習候補（回数）を表示
   voice-inputctl dict add 誤 正  辞書に追加
@@ -34,6 +40,63 @@ usage() {
   --max-score 点数   指定点以下の評価済み履歴だけ表示（0〜100）
   --json            絞り込んだ JSONL をそのまま表示
 EOF
+}
+
+current_asr() {
+  local selected=$default_asr
+  if [[ -r $asr_file ]]; then
+    IFS= read -r selected < "$asr_file" || true
+    [[ -n $selected ]] || selected=$default_asr
+  fi
+  printf '%s\n' "${VOICE_INPUT_ASR_BACKEND:-$selected}"
+}
+
+set_asr() {
+  local selected=$1
+  case $selected in
+    nano|haas|whisper) ;;
+    *)
+      printf 'バックエンドは nano / haas / whisper から選んでください: %s\n' "$selected" >&2
+      return 2 ;;
+  esac
+  mkdir -p "$config_dir"
+  chmod 700 "$config_dir"
+  printf '%s\n' "$selected" > "$asr_file"
+  chmod 600 "$asr_file"
+  if [[ ${VOICE_INPUT_ASR_NO_RESTART:-0} != 1 ]] && command -v systemctl >/dev/null 2>&1; then
+    systemctl --user restart voice-input-asr.service
+  fi
+  printf '音声認識バックエンド: %s\n' "$selected"
+}
+
+current_asr_device() {
+  local selected=auto running=''
+  if [[ -r $asr_device_file ]]; then
+    IFS= read -r selected < "$asr_device_file" || true
+    [[ -n $selected ]] || selected=auto
+  fi
+  if [[ -r ${XDG_RUNTIME_DIR:-}/voice-input/asr-device ]]; then
+    IFS= read -r running < "$XDG_RUNTIME_DIR/voice-input/asr-device" || true
+  fi
+  printf '%s%s\n' "${VOICE_INPUT_ASR_DEVICE:-$selected}" "${running:+（動作中: $running）}"
+}
+
+set_asr_device() {
+  local selected=$1
+  case $selected in
+    auto|cuda|cpu) ;;
+    *)
+      printf '実行先は auto / cuda / cpu から選んでください: %s\n' "$selected" >&2
+      return 2 ;;
+  esac
+  mkdir -p "$config_dir"
+  chmod 700 "$config_dir"
+  printf '%s\n' "$selected" > "$asr_device_file"
+  chmod 600 "$asr_device_file"
+  if [[ ${VOICE_INPUT_ASR_NO_RESTART:-0} != 1 ]] && command -v systemctl >/dev/null 2>&1; then
+    systemctl --user restart voice-input-asr.service
+  fi
+  printf '音声認識の実行先: %s\n' "$selected"
 }
 
 current_model() {
@@ -223,6 +286,16 @@ case ${1:-} in
       show) current_model ;;
       reset) rm -f "$model_file"; printf '既定モデル: %s\n' "$default_model" ;;
       *) set_model "$2" ;;
+    esac ;;
+  asr)
+    case ${2:-} in
+      ''|show) current_asr ;;
+      device)
+        case ${3:-} in
+          ''|show) current_asr_device ;;
+          *) set_asr_device "$3" ;;
+        esac ;;
+      *) set_asr "$2" ;;
     esac ;;
   logs) shift; show_logs "$@" ;;
   dict)

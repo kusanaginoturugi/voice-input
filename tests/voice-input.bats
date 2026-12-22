@@ -13,7 +13,7 @@ setup() {
   export XDG_DATA_HOME="$T/data"
   export XDG_STATE_HOME="$T/state"
   export XDG_CONFIG_HOME="$T/config"
-  unset VOICE_INPUT_LLM_MODEL
+  unset VOICE_INPUT_LLM_MODEL VOICE_INPUT_WHISPER_URL VOICE_INPUT_ASR_BACKEND VOICE_INPUT_WHISPER_MODEL
   export VOICE_INPUT_WHISPER_CLI="$T/bin/whisper-cli"
   export T
   state="$XDG_RUNTIME_DIR/voice-input"
@@ -34,8 +34,6 @@ setup() {
   export MOCK_VOLUME='Volume: 0.80'
   export MOCK_CURL=ok
   export MOCK_GPU_TEXT='GPUの結果'
-  export MOCK_CPU_TEXT='CPUの結果'
-  export MOCK_CLI=ok
   export MOCK_IME=1
   export MOCK_WTYPE=ok
   export MOCK_PASTE=ok
@@ -99,7 +97,7 @@ while [ "$#" -gt 0 ]; do
       vocabulary=*) printf '%s\n---\n' "${2#vocabulary=}" >> "$T/whisper-vocabularies" ;;
     esac
   fi
-  case "$1" in *chat/completions) is_llm=1 ;; *systemone) is_judge=1 ;; esac
+  case "$1" in *chat/completions) is_llm=1 ;; *systemone) is_judge=1 ;; http://*|https://*) url=$1 ;; esac
   shift
 done
 if [ "$is_judge" = 1 ]; then
@@ -134,6 +132,7 @@ if [ "$is_llm" = 1 ]; then
   exit 0
 fi
 echo curl whisper >> "$T/calls"
+printf '%s\n' "${url-}" > "$T/whisper-url"
 printf '%s\n' "$prompt" >> "$T/whisper-prompts"
 case "$MOCK_CURL" in
   ok) printf '%s\n' "$MOCK_GPU_TEXT" > "$out" ;;
@@ -145,16 +144,7 @@ esac
 EOF
   mock whisper-cli <<'EOF'
 echo "whisper-cli $*" >> "$T/calls"
-base=
-while [ "$#" -gt 0 ]; do
-  [ "$1" = -of ] && base=$2
-  shift
-done
-if [ "$MOCK_CLI" = oom ]; then
-  echo 'cudaMalloc failed: out of memory' >&2
-  exit 3
-fi
-printf '%s\n' "$MOCK_CPU_TEXT" > "$base.txt"
+exit 1
 EOF
   mock qs <<'EOF'
 echo "qs $*" >> "$T/calls"
@@ -334,52 +324,49 @@ MOCK
   [ "$(line_of 'hyprctl eval voice_input_paste()')" -lt "$(line_of 'hyprctl hl.dsp.submap("reset")')" ]
 }
 
-@test "GPU が失敗したら HUD に表示して CPU で再処理する" {
+@test "認識に失敗したら HUD に表示し、何も入力しない" {
   MOCK_CURL=fail
   start_fake_recording
   run "$SCRIPT"
-  [ "$status" -eq 0 ]
-  called 'hud -s off --no-voice 音声入力: GPU処理失敗、CPUへ切替'
-  called 'hud-status set voice-input 音声入力: CPUで処理中'
-  grep -q "^whisper-cli -t 12 -m $XDG_DATA_HOME/whisper/ggml-small.bin -f $state/input.wav " "$T/calls"
-  [ "$(cat "$T/typed")" = 'CPUの結果 ' ]
-  grep -q 'connection refused' "$state/gpu.log"
+  [ "$status" -eq 1 ]
+  called 'hud -s off --no-voice 音声入力: 文字起こしに失敗しました（Haas-ja-v1.5）'
+  [ "$(grep -c '^curl whisper' "$T/calls")" -eq 1 ]
+  [ ! -f "$T/typed" ]
+  [ ! -f "$T/clipboard" ]
+  ! grep -q '^whisper-cli' "$T/calls" || false
+  [ "$(cat "$T/submap")" = reset ]
+  [ ! -f "$state/hud-status" ]
+  [ ! -f "$state/asr-model" ]
+  grep -q 'connection refused' "$state/asr.log"
+  called 'wpctl set-volume 42 0.80'
 }
 
-@test "GPU が空の結果を返したら CPU で再処理する" {
+@test "認識結果が空なら通知して終了する" {
   MOCK_CURL=empty
   start_fake_recording
   run "$SCRIPT"
+  [ "$status" -eq 1 ]
+  called 'hud -s off --no-voice 音声入力: 文字起こしに失敗しました（Haas-ja-v1.5）'
+  [ ! -f "$T/typed" ]
+  [ "$(cat "$T/submap")" = reset ]
+}
+
+@test "Nano を選んでも同じポートに送る" {
+  export VOICE_INPUT_ASR_BACKEND=nano
+  start_fake_recording
+  run "$SCRIPT"
   [ "$status" -eq 0 ]
-  grep -q '^whisper-cli ' "$T/calls"
-  [ "$(cat "$T/typed")" = 'CPUの結果 ' ]
+  [ "$(cat "$T/whisper-url")" = http://127.0.0.1:8082/inference ]
+  [ "$(cat "$T/typed")" = 'GPUの結果 ' ]
+  [ "$(jq -r '.whisper_model' "$XDG_STATE_HOME/voice-input/history.jsonl")" = cohere-transcribe-2.0-nano ]
 }
 
-@test "VRAM 不足で whisper-cli も失敗したら HUD に表示し、何も入力しない" {
-  MOCK_CURL=fail
-  MOCK_CLI=oom
+@test "認識サーバーが CPU で動いているときはモデル名に (CPU) を付ける" {
+  echo cpu > "$state/asr-device"
   start_fake_recording
   run "$SCRIPT"
-  [ "$status" -eq 1 ]
-  called 'hud -s off --no-voice 音声入力: VRAM不足で処理できません'
-  [ ! -f "$T/typed" ]
-  ! called wtype || false
-  [ "$(cat "$T/submap")" = reset ]
-  [ ! -f "$state/hud-status" ]
-  grep -q 'out of memory' "$state/cpu.log"
-}
-
-@test "CPU モデルがなければ何も入力せずに失敗し、後片付けはする" {
-  MOCK_CURL=fail
-  rm "$XDG_DATA_HOME/whisper/ggml-small.bin"
-  start_fake_recording
-  run "$SCRIPT"
-  [ "$status" -eq 1 ]
-  [ ! -f "$T/typed" ]
-  ! called wtype || false
-  [ "$(cat "$T/submap")" = reset ]
-  [ ! -f "$state/hud-status" ]
-  called 'wpctl set-volume 42 0.80'
+  [ "$status" -eq 0 ]
+  [ "$(jq -r '.whisper_model' "$XDG_STATE_HOME/voice-input/history.jsonl")" = 'Haas-ja-v1.5 (CPU)' ]
 }
 
 @test "貼り付けが使えなければ wtype で打ち、IME が有効なら入力中だけ無効にする" {
@@ -504,7 +491,6 @@ EOF
 
 @test "録音中に開いたダイアログは、文字起こしに失敗したら閉じさせる" {
   MOCK_CURL=fail
-  rm "$XDG_DATA_HOME/whisper/ggml-small.bin"
   run "$SCRIPT"
   [ "$status" -eq 0 ]
   run "$SCRIPT"
@@ -803,17 +789,6 @@ EOF
   [ "$(jq -r '.prompt_retried' "$XDG_STATE_HOME/voice-input/history.jsonl")" = true ]
 }
 
-@test "CPU に切り替えたときもプロンプトを付ける" {
-  mkdir -p "$XDG_CONFIG_HOME/voice-input"
-  echo '@Claude Code' > "$XDG_CONFIG_HOME/voice-input/prompt.txt"
-  MOCK_CURL=fail
-  start_fake_recording
-  run "$SCRIPT"
-  [ "$status" -eq 0 ]
-  grep -q -- ' -nt --prompt @Claude Code -otxt ' "$T/calls"
-  [ "$(cat "$T/typed")" = 'CPUの結果 ' ]
-}
-
 @test "改行は空白にし、- で始まる文もそのまま入力する" {
   MOCK_GPU_TEXT='-から始まる
 二行目'
@@ -853,7 +828,7 @@ EOF
   [ "$(jq -r '.messages[1].content' "$T/llm-request.json")" = "$MOCK_GPU_TEXT " ]
   [ "$(jq -r '.chat_template_kwargs.enable_thinking' "$T/llm-request.json")" = false ]
   jq -e --arg raw "$MOCK_GPU_TEXT " --arg output "$MOCK_LLM_TEXT" '
-    .whisper_model == "ggml-medium-q8_0.bin" and
+    .whisper_model == "Haas-ja-v1.5" and
     .llm_model == "gemma-4-E4B-it-qat" and .cleanup_status == "applied" and
     .raw_text == $raw and .output_text == $output and
     (.whisper_ms | type == "number") and (.cleanup_ms | type == "number") and
@@ -1058,14 +1033,6 @@ EOF
   [ "$(wc -l < "$XDG_STATE_HOME/voice-input/history.jsonl")" -eq 2 ]
 }
 
-@test "CPU 再処理時は実際に使った Whisper モデルを記録する" {
-  MOCK_CURL=fail
-  start_fake_recording
-  run "$SCRIPT"
-  [ "$status" -eq 0 ]
-  [ "$(jq -r '.whisper_model' "$XDG_STATE_HOME/voice-input/history.jsonl")" = ggml-small.bin ]
-}
-
 @test "VOICE_INPUT_LOG=0 なら履歴を保存しない" {
   VOICE_INPUT_LOG=0
   start_fake_recording
@@ -1188,4 +1155,89 @@ EOF
   [ "$(jq -r '.id' "$XDG_STATE_HOME/voice-input/history.jsonl")" = \
     "$(jq -r '.record_id' "$XDG_STATE_HOME/voice-input/judgments.jsonl")" ]
   [ "$(line_of 'hyprctl eval voice_input_paste()')" -lt "$(line_of 'curl judge')" ]
+}
+
+@test "voice-inputctl asr でバックエンドを保存・表示できる" {
+  export VOICE_INPUT_ASR_NO_RESTART=1
+  run "$CTL" asr show
+  [ "$status" -eq 0 ]
+  [ "$output" = haas ]
+
+  run "$CTL" asr haas
+  [ "$status" -eq 0 ]
+  [ "$(stat -c %a "$XDG_CONFIG_HOME/voice-input/asr")" = 600 ]
+  run "$CTL" asr show
+  [ "$status" -eq 0 ]
+  [ "$output" = haas ]
+
+  run "$CTL" asr invalid
+  [ "$status" -eq 2 ]
+}
+
+@test "voice-inputctl asr device で実行先を保存・表示できる" {
+  export VOICE_INPUT_ASR_NO_RESTART=1
+  run "$CTL" asr device
+  [ "$status" -eq 0 ]
+  [ "$output" = auto ]
+
+  run "$CTL" asr device cpu
+  [ "$status" -eq 0 ]
+  [ "$(cat "$XDG_CONFIG_HOME/voice-input/asr-device")" = cpu ]
+  echo cpu > "$state/asr-device"
+  run "$CTL" asr device show
+  [ "$output" = 'cpu（動作中: cpu）' ]
+
+  run "$CTL" asr device gpu
+  [ "$status" -eq 2 ]
+}
+
+# voice-input-asr は uv の代わりに引数を書くだけの偽物で起動する
+launch_asr() {
+  mkdir -p "$HOME/src/Haas-ASR" "$HOME/src/voice-input/nano-asr"
+  mock_at "$HOME/.local/bin/uv" <<'EOF'
+echo "$*" > "$T/asr-args"
+EOF
+  run "$BATS_TEST_DIRNAME/../voice-input-asr"
+}
+
+@test "voice-input-asr は VRAM が足りれば GPU、足りなければ CPU で起動する" {
+  mock nvidia-smi <<'EOF'
+echo "$MOCK_FREE"
+EOF
+  MOCK_FREE=8000 launch_asr
+  [ "$status" -eq 0 ]
+  grep -q -- '--device cuda' "$T/asr-args"
+  [ "$(cat "$state/asr-device")" = cuda ]
+
+  MOCK_FREE=1000 launch_asr
+  [ "$status" -eq 0 ]
+  grep -q -- '--device cpu' "$T/asr-args"
+  [ "$(cat "$state/asr-device")" = cpu ]
+}
+
+@test "voice-input-asr は GPU がなければ CPU、設定で cpu に固定もできる" {
+  mock nvidia-smi <<'EOF'
+exit 9
+EOF
+  launch_asr
+  grep -q -- '--device cpu' "$T/asr-args"
+
+  mock nvidia-smi <<'EOF'
+echo 8000
+EOF
+  mkdir -p "$XDG_CONFIG_HOME/voice-input"
+  echo nano > "$XDG_CONFIG_HOME/voice-input/asr"
+  echo cpu > "$XDG_CONFIG_HOME/voice-input/asr-device"
+  launch_asr
+  grep -q -- 'server.py --port 8082 --device cpu' "$T/asr-args"
+}
+
+@test "Haas を選択すると v1.5 を履歴に記録する" {
+  export VOICE_INPUT_ASR_NO_RESTART=1
+  run "$CTL" asr haas
+  [ "$status" -eq 0 ]
+  start_fake_recording
+  run "$SCRIPT"
+  [ "$status" -eq 0 ]
+  [ "$(jq -r '.whisper_model' "$XDG_STATE_HOME/voice-input/history.jsonl")" = Haas-ja-v1.5 ]
 }

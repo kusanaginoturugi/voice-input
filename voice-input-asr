@@ -1,0 +1,74 @@
+#!/bin/sh
+# Start the one ASR server for voice-input on 127.0.0.1:8082 (whisper-server compatible /inference).
+# Backend: ~/.config/voice-input/asr (haas / nano / whisper; VOICE_INPUT_ASR_BACKEND overrides).
+# Device:  ~/.config/voice-input/asr-device (auto / cuda / cpu; VOICE_INPUT_ASR_DEVICE overrides).
+#   auto uses the GPU when it has enough free VRAM for the backend, else the CPU.
+#   The chosen device is written to $XDG_RUNTIME_DIR/voice-input/asr-device for the client.
+set -eu
+
+config_dir="${XDG_CONFIG_HOME:-$HOME/.config}/voice-input"
+read_config() {  # FILE DEFAULT
+  value=
+  [ ! -r "$1" ] || value=$(head -n 1 "$1")
+  printf '%s\n' "${value:-$2}"
+}
+backend=$(read_config "$config_dir/asr" haas)
+backend="${VOICE_INPUT_ASR_BACKEND:-$backend}"
+device=$(read_config "$config_dir/asr-device" auto)
+device="${VOICE_INPUT_ASR_DEVICE:-$device}"
+port="${VOICE_INPUT_ASR_PORT:-8082}"
+
+# VRAM each backend needs with some headroom, in MiB.
+case "$backend" in
+  haas) need=3000 ;;
+  nano) need=2000 ;;
+  whisper) need=2000 ;;
+  *)
+    printf 'voice-input-asr: unknown backend: %s (expected: nano, haas, whisper)\n' "$backend" >&2
+    exit 2
+    ;;
+esac
+
+case "$device" in
+  auto)
+    free=$(nvidia-smi --query-gpu=memory.free --format=csv,noheader,nounits 2>/dev/null | head -n 1 | tr -dc 0-9) || free=
+    if [ -n "$free" ] && [ "$free" -ge "$need" ]; then
+      device=cuda
+    else
+      device=cpu
+      printf 'voice-input-asr: free VRAM %s MiB < %s MiB, using the CPU\n' "${free:-unknown}" "$need" >&2
+    fi
+    ;;
+  cuda|cpu) ;;
+  *)
+    printf 'voice-input-asr: unknown device: %s (expected: auto, cuda, cpu)\n' "$device" >&2
+    exit 2
+    ;;
+esac
+printf 'voice-input-asr: %s on %s\n' "$backend" "$device" >&2
+
+if [ -n "${XDG_RUNTIME_DIR:-}" ]; then
+  mkdir -p "$XDG_RUNTIME_DIR/voice-input"
+  printf '%s\n' "$device" > "$XDG_RUNTIME_DIR/voice-input/asr-device"
+fi
+
+case "$backend" in
+  nano)
+    cd "$HOME/src/voice-input/nano-asr"
+    exec "$HOME/.local/bin/uv" run --quiet python server.py --port "$port" --device "$device"
+    ;;
+  haas)
+    cd "$HOME/src/Haas-ASR"
+    exec "$HOME/.local/bin/uv" run --group demo --quiet python local/server.py \
+      --model third-intelligence/Haas-ja-v1.5 --port "$port" --device "$device"
+    ;;
+  whisper)
+    whisper_dir="${XDG_DATA_HOME:-$HOME/.local/share}/whisper"
+    if [ "$device" = cpu ]; then
+      model="${VOICE_INPUT_WHISPER_MODEL_PATH:-$whisper_dir/ggml-small.bin}"
+      exec /usr/bin/whisper-server -m "$model" -l ja -nt -ng -t 4 --host 127.0.0.1 --port "$port"
+    fi
+    model="${VOICE_INPUT_WHISPER_MODEL_PATH:-$whisper_dir/ggml-medium.bin}"
+    exec /usr/bin/whisper-server -m "$model" -l ja -nt -t 4 --host 127.0.0.1 --port "$port"
+    ;;
+esac

@@ -1,0 +1,10 @@
+[Unit]
+Description=ASR server for voice-input (nano / haas / whisper on :8082)
+
+[Service]
+ExecStart=%h/.local/bin/voice-input-asr
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

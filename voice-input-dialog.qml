@@ -88,6 +88,7 @@ ShellRoot {
     }
 
     property string phase: "recording"
+    property string modelName: ""
     // Ctrl+Enter で録音を止めに行った後。二度押しで録音をもう一度始めないようにする
     property bool stopping: false
     property int recordingSeconds: 0
@@ -102,7 +103,10 @@ ShellRoot {
     }
 
     function applyState(state) {
-        if (!state || state.phase === phase)
+        if (!state)
+            return
+        modelName = state.model || ""
+        if (state.phase === phase)
             return
         phase = state.phase
         if (phase === "editing") {
@@ -178,14 +182,15 @@ ShellRoot {
 
                 Text {
                     text: {
+                        const model = root.modelName ? " [" + root.modelName + "]" : ""
                         if (root.phase === "recording") {
                             const time = Math.floor(root.recordingSeconds / 60) + ":" + String(root.recordingSeconds % 60).padStart(2, "0")
                             return root.stopping ? "音声入力: 録音を止めています…"
-                                : "● 音声入力: 録音中 " + time + "（SUPER + H か Ctrl+Enter で止める、Esc でやめる）"
+                                : "● 音声入力: 録音中 " + time + model + "（SUPER + H か Ctrl+Enter で止める、Esc でやめる）"
                         }
                         if (root.phase === "transcribing")
-                            return "音声入力: 文字起こし中…（Esc でやめる）"
-                        return "音声入力: 直してから Ctrl+Enter で貼り付け（Enter は改行、Esc でやめる）"
+                            return "音声入力: 文字起こし中…" + model + "（Esc でやめる）"
+                        return "音声入力" + model + ": 直してから Ctrl+Enter で貼り付け（Enter は改行、Esc でやめる）"
                     }
                     color: root.phase === "recording" && !root.stopping ? root.accent : root.muted
                     font.pixelSize: 13
